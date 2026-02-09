@@ -38,6 +38,12 @@ nats bench kv put --clients 10
 # get messages from a kv using synchronous get operations and randomizing the key each time
 nats bench kv get --randomize=100000 --clients 10
 
+# put objects into an Object Store bucket (creates bucket benchobj if needed)
+nats bench obj put --clients 4 --msgs 1000 --size 4K --purge
+
+# get objects from an Object Store bucket (run after obj put to measure read throughput)
+nats bench obj get --clients 4 --msgs 1000
+
 # remember when benchmarking JetStream
 Once you are finished benchmarking, remember to free up the resources (i.e. memory and files) consumed by the stream using 'nats stream rm'.
 

@@ -23,6 +23,9 @@ const (
 	TypeOldJSPull              = "oldjspull"
 	TypeKVPut                  = "kvput"
 	TypeKVGet                  = "kvget"
+	TypeObjPut                 = "objput"
+	TypeObjGet                 = "objget"
+	DefaultObjectBucketName    = "benchobj"
 	AckModeNone                = "none"
 	AckModeAll                 = "all"
 	AckModeExplicit            = "explicit"
@@ -58,6 +61,10 @@ func GetBenchTypeLabel(benchType string) string {
 		return "JetStream KV putter"
 	case TypeKVGet:
 		return "JetStream KV getter"
+	case TypeObjPut:
+		return "JetStream Object Store putter"
+	case TypeObjGet:
+		return "JetStream Object Store getter"
 	case TypeOldJSOrdered:
 		return "JetStream ordered ephemeral consumer (old API)"
 	case TypeOldJSPush:

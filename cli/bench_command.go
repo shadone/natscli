@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"math"
 	"math/rand/v2"
@@ -139,6 +140,14 @@ func configureBenchCommand(app commandHost) {
 		f.Flag("randomize", "Randomly put messages using keys between 0 and this number (set to 0 for sequential access)").Default("0").IntVar(&c.randomize)
 	}
 
+	addObjPutFlags := func(f *fisk.CmdClause) {
+		f.Flag("storage", "JetStream storage (memory/file) for the Object Store bucket").Default("file").EnumVar(&c.storage, "memory", "file")
+		f.Flag("replicas", "Number of replicas for the Object Store bucket").Default("1").IntVar(&c.replicas)
+		f.Flag("maxbytes", "The maximum size of the Object Store bucket in bytes").Default("1GB").StringVar(&c.streamMaxBytesString)
+		f.Flag("purge", "Purge the bucket before running (delete and recreate)").UnNegatableBoolVar(&c.purge)
+		f.Flag("randomize", "Randomly put objects using keys between 0 and this number (set to 0 for sequential access)").Default("0").IntVar(&c.randomize)
+	}
+
 	benchCommand := app.Command("bench", "Benchmark utility")
 	addCheat("bench", benchCommand)
 
@@ -219,6 +228,17 @@ func configureBenchCommand(app commandHost) {
 
 	kvget := kvCommand.Command("get", "Get messages from a KV bucket").Action(c.kvGetAction)
 	kvget.Flag("randomize", "Randomly get messages using keys between 0 and this number (set to 0 for sequential access)").Default("0").IntVar(&c.randomize)
+
+	objCommand := benchCommand.Command("obj", "Object Store benchmark operations")
+	addCommonFlags(objCommand)
+	objCommand.Flag("bucket", "The Object Store bucket to use for the benchmark").Default(bench.DefaultObjectBucketName).StringVar(&c.streamOrBucketName)
+	objCommand.Flag("sleep", "Sleep for the specified interval after each put or get").Default("0s").PlaceHolder("DURATION").DurationVar(&c.sleep)
+
+	objput := objCommand.Command("put", "Put objects into an Object Store bucket").Action(c.objPutAction)
+	addObjPutFlags(objput)
+
+	objget := objCommand.Command("get", "Get objects from an Object Store bucket").Action(c.objGetAction)
+	objget.Flag("randomize", "Randomly get objects using keys between 0 and this number (set to 0 for sequential access)").Default("0").IntVar(&c.randomize)
 
 	oldJSCommand := benchCommand.Command("oldjs", "JetStream benchmark commands using the old JS API").Hidden()
 	addCommonFlags(oldJSCommand)
@@ -413,6 +433,19 @@ func (c *benchCmd) generateBanner(benchType string) string {
 		argnvps = append(argnvps, nvp{"purge", f(c.purge)})
 		streamOrBucketAttribues()
 	case bench.TypeKVGet:
+		argnvps = append(argnvps, nvp{"bucket", c.streamOrBucketName})
+		argnvps = append(argnvps, nvp{"sleep", f(c.sleep)})
+		argnvps = append(argnvps, nvp{"randomize", f(c.randomize)})
+		streamOrBucketAttribues()
+	case bench.TypeObjPut:
+		argnvps = append(argnvps, nvp{"bucket", c.streamOrBucketName})
+		argnvps = append(argnvps, nvp{"sleep", f(c.sleep)})
+		argnvps = append(argnvps, nvp{"purge", f(c.purge)})
+		argnvps = append(argnvps, nvp{"randomize", f(c.randomize)})
+		argnvps = append(argnvps, nvp{"storage", c.storage})
+		argnvps = append(argnvps, nvp{"max-bytes", f(uint64(c.streamMaxBytes))})
+		argnvps = append(argnvps, nvp{"replicas", f(c.replicas)})
+	case bench.TypeObjGet:
 		argnvps = append(argnvps, nvp{"bucket", c.streamOrBucketName})
 		argnvps = append(argnvps, nvp{"sleep", f(c.sleep)})
 		argnvps = append(argnvps, nvp{"randomize", f(c.randomize)})
@@ -1480,6 +1513,152 @@ func (c *benchCmd) kvGetAction(_ *fisk.ParseContext) error {
 	}
 
 	return nil
+}
+
+func (c *benchCmd) objPutAction(_ *fisk.ParseContext) error {
+	err := c.processActionArgs()
+	if err != nil {
+		return err
+	}
+
+	if c.numClients > c.numMsg {
+		c.numClients = c.numMsg
+	}
+
+	banner := c.generateBanner(bench.TypeObjPut)
+	log.Println(banner)
+	bm := bench.NewBenchmark("NATS", bench.TypeObjPut, c.numClients)
+
+	startwg := &sync.WaitGroup{}
+	donewg := &sync.WaitGroup{}
+	errChan := make(chan error, c.numClients)
+
+	nc, err := nats.Connect(opts().Config.ServerURL(), natsOpts()...)
+	if err != nil {
+		return fmt.Errorf("connecting: %w", err)
+	}
+	defer nc.Close()
+
+	js, err := c.getJS(nc)
+	if err != nil {
+		return err
+	}
+
+	if c.purge {
+		_ = js.DeleteObjectStore(ctx, c.streamOrBucketName)
+	}
+
+	if c.streamOrBucketName == bench.DefaultObjectBucketName {
+		_, err = js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{
+			Bucket:   c.streamOrBucketName,
+			Storage:  c.storageType(),
+			Replicas: c.replicas,
+			MaxBytes: c.streamMaxBytes,
+		})
+		if err != nil {
+			return fmt.Errorf("creating Object Store bucket: %w", err)
+		}
+	}
+
+	pubCounts := msgsPerClient(c.numMsg, c.numClients)
+	trigger := make(chan struct{})
+	for i := 0; i < c.numClients; i++ {
+		nc, err := nats.Connect(opts().Config.ServerURL(), natsOpts()...)
+		if err != nil {
+			return err
+		}
+		defer nc.Close()
+
+		nc.SetDisconnectErrHandler(c.disconnectionHandler)
+		nc.SetErrorHandler(c.errorHandler)
+
+		startwg.Add(1)
+		donewg.Add(1)
+
+		go c.runObjPutter(bm, errChan, nc, startwg, donewg, trigger, pubCounts[i], c.offset(i, pubCounts), i)
+	}
+
+	if c.progressBar {
+		uiprogress.Start()
+	}
+
+	startwg.Wait()
+	close(trigger)
+	donewg.Wait()
+
+	var err2 error
+	for i := 0; i < c.numClients; i++ {
+		if err := <-errChan; err != nil {
+			log.Printf("Error from client %d: %v", i, err)
+			if err2 == nil {
+				err2 = err
+			}
+		}
+	}
+
+	if err2 != nil {
+		return err2
+	}
+
+	bm.Close()
+	return c.printResults(bm)
+}
+
+func (c *benchCmd) objGetAction(_ *fisk.ParseContext) error {
+	err := c.processActionArgs()
+	if err != nil {
+		return err
+	}
+
+	banner := c.generateBanner(bench.TypeObjGet)
+	log.Println(banner)
+	bm := bench.NewBenchmark("NATS", bench.TypeObjGet, c.numClients)
+
+	startwg := &sync.WaitGroup{}
+	donewg := &sync.WaitGroup{}
+	errChan := make(chan error, c.numClients)
+
+	subCounts := msgsPerClient(c.numMsg, c.numClients)
+
+	for i := 0; i < c.numClients; i++ {
+		nc, err := nats.Connect(opts().Config.ServerURL(), natsOpts()...)
+		if err != nil {
+			return fmt.Errorf("client number %d could not connect: %w", i, err)
+		}
+		defer nc.Close()
+
+		nc.SetDisconnectErrHandler(c.disconnectionHandler)
+		nc.SetErrorHandler(c.errorHandler)
+
+		startwg.Add(1)
+		donewg.Add(1)
+
+		go c.runObjGetter(bm, errChan, nc, startwg, donewg, subCounts[i], c.offset(i, subCounts), i)
+	}
+	startwg.Wait()
+
+	if c.progressBar {
+		uiprogress.Start()
+	}
+
+	donewg.Wait()
+
+	var err2 error
+	for i := 0; i < c.numClients; i++ {
+		if err := <-errChan; err != nil {
+			log.Printf("Error from client %d: %v", i, err)
+			if err2 == nil {
+				err2 = err
+			}
+		}
+	}
+
+	if err2 != nil {
+		return err2
+	}
+
+	bm.Close()
+	return c.printResults(bm)
 }
 
 func (c *benchCmd) oldjsOrderedAction(_ *fisk.ParseContext) error {
@@ -2837,6 +3016,184 @@ func (c *benchCmd) runKVGetter(bm *bench.BenchmarkResults, errChan chan error, n
 		if entry.Value() == nil {
 			log.Printf("Warning: got no value for key '%d'", offset+i)
 		}
+
+		if progress != nil {
+			progress.Incr()
+		}
+
+		time.Sleep(c.sleep)
+	}
+
+	ch <- time.Now()
+	start := <-ch
+	end := <-ch
+
+	state = "Finished  "
+
+	bm.AddSample(bench.NewSample(numMsg, c.msgSize, start, end, latencies, nc))
+
+	donewg.Done()
+	errChan <- nil
+}
+
+func (c *benchCmd) objPutter(nc *nats.Conn, progress *uiprogress.Bar, payload []byte, numMsg int, offset int) ([]uint64, error) {
+	ctx := context.Background()
+
+	js, err := c.getJS(nc)
+	if err != nil {
+		return nil, err
+	}
+
+	objStore, err := js.ObjectStore(ctx, c.streamOrBucketName)
+	if err != nil {
+		return nil, fmt.Errorf("getting Object Store bucket '%s': %w", c.streamOrBucketName, err)
+	}
+
+	state := "Putting   "
+	if progress != nil {
+		progress.PrependFunc(func(b *uiprogress.Bar) string {
+			return state
+		})
+	}
+
+	latencies := make([]uint64, numMsg)
+
+	for i := 0; i < numMsg; i++ {
+		if progress != nil {
+			progress.Incr()
+		}
+
+		key := offset + i
+		if c.randomize > 0 {
+			key = rand.IntN(c.randomize)
+		}
+		keyStr := strconv.Itoa(key)
+
+		start := time.Now()
+		_, err = objStore.PutBytes(ctx, keyStr, payload)
+		if err != nil {
+			return nil, fmt.Errorf("putting object %s: %w", keyStr, err)
+		}
+
+		latencies[i] = uint64(time.Since(start).Nanoseconds())
+		time.Sleep(c.sleep)
+	}
+
+	state = "Finished  "
+	return latencies, nil
+}
+
+func (c *benchCmd) runObjPutter(bm *bench.BenchmarkResults, errChan chan error, nc *nats.Conn, startwg *sync.WaitGroup, donewg *sync.WaitGroup, trigger chan struct{}, numMsg int, offset int, clientNumber int) {
+	startwg.Done()
+	var progress *uiprogress.Bar
+
+	log.Printf("[%d] Starting %s, putting %s objects", clientNumber+1, bench.GetBenchTypeLabel(bench.TypeObjPut), f(numMsg))
+
+	if c.progressBar {
+		progress = uiprogress.AddBar(numMsg).AppendCompleted().PrependElapsed()
+		progress.Width = iu.ProgressWidth()
+	}
+
+	payload := make([]byte, c.msgSize)
+	<-trigger
+
+	if c.sleep != 0 && clientNumber != 0 {
+		n := rand.Int64N(c.sleep.Nanoseconds())
+		time.Sleep(time.Duration(n))
+	}
+
+	start := time.Now()
+	latencies, err := c.objPutter(nc, progress, payload, numMsg, offset)
+	if err != nil {
+		errChan <- fmt.Errorf("putting: %w", err)
+		donewg.Done()
+		return
+	}
+
+	err = nc.Flush()
+	if err != nil {
+		errChan <- fmt.Errorf("flushing: %w", err)
+		donewg.Done()
+		return
+	}
+
+	bm.AddSample(bench.NewSample(numMsg, c.msgSize, start, time.Now(), latencies, nc))
+
+	donewg.Done()
+	errChan <- nil
+}
+
+func (c *benchCmd) runObjGetter(bm *bench.BenchmarkResults, errChan chan error, nc *nats.Conn, startwg *sync.WaitGroup, donewg *sync.WaitGroup, numMsg int, offset int, clientNumber int) {
+	ch := make(chan time.Time, 2)
+	var progress *uiprogress.Bar
+
+	log.Printf("[%d] Starting %s, getting %s objects", clientNumber+1, bench.GetBenchTypeLabel(bench.TypeObjGet), f(numMsg))
+
+	if c.progressBar {
+		progress = uiprogress.AddBar(numMsg).AppendCompleted().PrependElapsed()
+		progress.Width = iu.ProgressWidth()
+	}
+
+	state := "Setup     "
+	if progress != nil {
+		progress.PrependFunc(func(b *uiprogress.Bar) string {
+			return state
+		})
+	}
+
+	ctx := context.Background()
+
+	js, err := c.getJS(nc)
+	if err != nil {
+		errChan <- fmt.Errorf("getting the JetStream instance: %w", err)
+		startwg.Done()
+		donewg.Done()
+		return
+	}
+
+	startwg.Done()
+
+	objStore, err := js.ObjectStore(ctx, c.streamOrBucketName)
+	if err != nil {
+		errChan <- fmt.Errorf("finding Object Store bucket '%s': %w", c.streamOrBucketName, err)
+		donewg.Done()
+		return
+	}
+
+	latencies := make([]uint64, numMsg)
+	startTime := time.Now()
+	ch <- startTime
+
+	if progress != nil {
+		progress.TimeStarted = startTime
+	}
+
+	state = "Getting   "
+
+	for i := 0; i < numMsg; i++ {
+		var key string
+		if c.randomize == 0 {
+			key = strconv.Itoa(offset + i)
+		} else {
+			key = strconv.Itoa(rand.IntN(c.randomize))
+		}
+
+		start := time.Now()
+		res, err := objStore.Get(ctx, key)
+		if err != nil {
+			errChan <- fmt.Errorf("getting object %s: %w", key, err)
+			donewg.Done()
+			return
+		}
+
+		_, err = io.Copy(io.Discard, res)
+		if err != nil {
+			errChan <- fmt.Errorf("reading object %s: %w", key, err)
+			donewg.Done()
+			return
+		}
+
+		latencies[i] = uint64(time.Since(start).Nanoseconds())
 
 		if progress != nil {
 			progress.Incr()

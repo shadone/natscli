@@ -78,9 +78,9 @@ func (bm *BenchmarkResults) AddSample(s *BenchSample) {
 // Prefix generates the "P" or "S" prefix for the BenchmarkResults type
 func (bm *BenchmarkResults) Prefix() string {
 	switch bm.BenchType {
-	case TypeCorePub, TypeJSPubAsync, TypeJSPubBatch, TypeJSPubSync, TypeKVPut, TypeServiceRequest:
+	case TypeCorePub, TypeJSPubAsync, TypeJSPubBatch, TypeJSPubSync, TypeKVPut, TypeObjPut, TypeServiceRequest:
 		return "P"
-	case TypeCoreSub, TypeJSConsume, TypeJSFetch, TypeJSOrdered, TypeJSGetSync, TypeJSGetDirectBatched, TypeKVGet, TypeOldJSPush, TypeOldJSPull, TypeOldJSOrdered:
+	case TypeCoreSub, TypeJSConsume, TypeJSFetch, TypeJSOrdered, TypeJSGetSync, TypeJSGetDirectBatched, TypeKVGet, TypeObjGet, TypeOldJSPush, TypeOldJSPull, TypeOldJSOrdered:
 		return "S"
 	case TypeServiceServe:
 		return "?" // at this time service servers never complete and do not produce samples
